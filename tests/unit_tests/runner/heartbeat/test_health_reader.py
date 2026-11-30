@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
 import json
 
 from flagscale.runner.heartbeat.health_reader import HardwareHealthReader
@@ -98,13 +99,16 @@ def test_missing_node_snapshot_is_reported_after_startup_grace(tmp_path):
     missing_index, missing_findings = reader.poll(now_unix_ns=31_000_000_000)
     assert missing_index.overall_status == "unavailable"
     assert missing_index.missing_node_ranks == (1,)
-    assert missing_index.summary()["nodes"][1] == {
+    missing = missing_index.summary()["nodes"][1]
+    error = missing.pop("read_error")
+    assert (error["errno"], error["stage"], error["node_rank"]) == (errno.ENOENT, "read", 1)
+    assert missing == {
         "node_rank": 1,
         "hostname": None,
         "status": "unavailable",
         "sample_age_s": None,
         "source": None,
-        "error": "gpu_health_snapshot_not_generated",
+        "error": "gpu_health_snapshot_not_observed",
         "gpus": [],
     }
     assert [finding["finding_type"] for finding in missing_findings] == [
@@ -132,7 +136,12 @@ def test_missing_node_snapshot_is_reported_after_startup_grace(tmp_path):
     assert recovered_findings == []
 
     node_one.unlink()
-    repeated_findings = reader.poll(now_unix_ns=34_000_000_000)[1]
-    assert [finding["finding_type"] for finding in repeated_findings] == [
-        "gpu_health_snapshot_missing"
+    cached, findings = reader.poll(now_unix_ns=34_000_000_000)
+    assert cached.missing_node_ranks == ()
+    assert cached.summary()["nodes"][1]["using_cached_snapshot"]
+    assert not findings
+    expired, findings = reader.poll(now_unix_ns=63_000_000_000)
+    assert expired.summary()["nodes"][1]["status"] == "stale"
+    assert [(f["finding_type"], f["node_rank"]) for f in findings] == [
+        ("gpu_health_snapshot_read_failed", 1)
     ]
