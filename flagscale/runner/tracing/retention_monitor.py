@@ -24,7 +24,11 @@ class LiveNodes:
         self.owners = {}
         self.pool = ThreadPoolExecutor(max_workers=max(1, min(count, 32)))
         self.max_read_rounds = 4
-        self.last_freeze = None
+        self.pending_incidents = {}
+        self.capture_errors = {}
+        self.capture_generations = {}
+        self.gap_seen = set()
+        self.journal_offsets = {}
 
     def _client(self, node):
         if node not in self.clients:
@@ -63,6 +67,30 @@ class LiveNodes:
                 break
         return events
 
+    def capture_gaps(self, analyzer):
+        for node in range(self.count):
+            status = self.statuses.get(node, {})
+            if self.gaps[node] or (node in self.statuses and node in self.read_errors):
+                affected = self._ranks(node)
+            elif status.get("loss"):
+                known = status.get("loss_ranks")
+                affected = self._ranks(node) if known is None else set(known)
+            else:
+                continue
+            new = {r for r in affected if (node, r) not in self.gap_seen}
+            if new:
+                related = set().union(*(analyzer.related_ranks(r) for r in new))
+                self.incident(
+                    related,
+                    "retention_evidence_gap",
+                    time.time_ns(),
+                    source_node=node,
+                    source_ranks=sorted(new),
+                )
+                self.gap_seen.update((node, r) for r in new)
+        if self.pending_incidents:
+            self.flush_incidents()
+
     def source_issues(self):
         sources = {}
         for node, status in self.statuses.items():
@@ -89,12 +117,78 @@ class LiveNodes:
                 "inspector_correlation_reason": "retention_source_unavailable",
             }
 
-    def freeze(self):
-        # Keep one bounded incident window per node and coalesce an alarm burst.
-        now = time.monotonic()
-        if self.last_freeze is None or now - self.last_freeze >= 60:
-            atomic(self.shared / "incident", time.time_ns())
-            self.last_freeze = now
+    def _ranks(self, node):
+        observed = {r for r, _, _ in self.statuses.get(node, {}).get("sources", [])}
+        return observed | set(range(node * self.local_processes, (node + 1) * self.local_processes))
+
+    def incident(self, ranks, kind, stamp, **details):
+        trigger = dict(kind=kind, detected_at_unix_ns=stamp, **details)
+        for node in range(self.count):
+            for rank in self._ranks(node) & ranks:
+                self.pending_incidents.setdefault((node, rank), trigger)
+
+    def flush_incidents(self):
+        jobs = [
+            (key, self.pool.submit(self._send_incident, *key, trigger))
+            for key, trigger in self.pending_incidents.items()
+        ]
+        for key, job in jobs:
+            try:
+                generation = job.result()
+                self.capture_generations[key[0]] = max(
+                    generation, self.capture_generations.get(key[0], 0)
+                )
+            except (OSError, ValueError, KeyError) as exc:
+                self.capture_errors[str(key)] = str(exc)
+            else:
+                self.capture_errors.pop(str(key), None)
+                del self.pending_incidents[key]
+
+    def _send_incident(self, node, rank, trigger):
+        return self._client(node).request(op="incident", ranks=[rank], trigger=trigger)[
+            "generation"
+        ]
+
+    def freeze_findings(self, findings, analyzer):
+        for finding in findings:
+            ranks = analyzer.incident_ranks(finding)
+            for rank in ranks:
+                self.incident(
+                    {rank},
+                    finding.hang_type,
+                    finding.detected_at_unix_ns,
+                    comm_uid_hash=finding.comm_uid_hash,
+                    comm_seq=finding.comm_seq,
+                    last_heartbeat_unix_ns=analyzer.last_heartbeat_ns(rank),
+                )
+        if self.pending_incidents:
+            self.flush_incidents()
+
+    def heartbeat_incidents(self, directory, analyzer):
+        path = Path(directory) / "findings.jsonl"
+        try:
+            with path.open("rb") as f:
+                offset = self.journal_offsets.get(path, 0)
+                f.seek(offset if path.stat().st_size >= offset else 0)
+                while line := f.readline():
+                    if not line.endswith(b"\n"):
+                        break
+                    self.journal_offsets[path] = f.tell()
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if row.get("run_id") != self.run_id or type(row.get("rank")) is not int:
+                        continue
+                    self.incident(
+                        analyzer.related_ranks(row["rank"]),
+                        row.get("finding_type"),
+                        row.get("detected_at_unix_ns"),
+                        source_rank=row["rank"],
+                        last_heartbeat_unix_ns=row.get("last_heartbeat_unix_ns"),
+                    )
+        except FileNotFoundError:
+            pass
 
     def final_status(self):
         errors, finals = {}, {}
@@ -109,7 +203,7 @@ class LiveNodes:
                 finals[n] = saved["status"]
             except (OSError, KeyError, ValueError) as exc:
                 errors[n] = str(exc)
-        complete = len(finals) == self.count
+        complete = len(finals) == self.count and not self.pending_incidents
         for n, status in finals.items():
             ranks = {r for r, _, _ in status["sources"]}
             expected = set(range(n * self.local_processes, (n + 1) * self.local_processes))
@@ -128,6 +222,7 @@ class LiveNodes:
             status="complete" if complete else "incomplete",
             scope="received_probe_stream_and_retained_device_evidence",
             missing_seals=errors,
+            incident_capture_errors=dict(self.capture_errors),
             node_status=finals,
             probe_cursor=self.cursor,
             missed_probe_events=self.gaps,
@@ -141,14 +236,34 @@ class LiveNodes:
                 analyzer.ingest(
                     event, observed_monotonic_s=time.monotonic(), observed_unix_ns=time.time_ns()
                 )
+            self.capture_gaps(analyzer)
             result = self.final_status()
-            if not result["missing_seals"] and all(
-                self.cursor[n] >= s["last_sequence"] for n, s in result["node_status"].items()
+            if not result["missing_seals"] and not self.pending_incidents:
+                for node, generation in self.capture_generations.items():
+                    try:
+                        if (
+                            self._client(node).request(op="incident_status")["persisted"]
+                            < generation
+                        ):
+                            raise ValueError("incident window still being written")
+                    except (OSError, KeyError, ValueError) as exc:
+                        self.capture_errors[str(node)] = str(exc)
+                    else:
+                        self.capture_errors.pop(str(node), None)
+            if (
+                not result["missing_seals"]
+                and not self.capture_errors
+                and all(
+                    self.cursor[n] >= s["last_sequence"] for n, s in result["node_status"].items()
+                )
             ):
                 break
             if time.monotonic() >= end:
                 break
             time.sleep(0.15)
+        if self.capture_errors:
+            result["status"] = "incomplete"
+        result["incident_capture_errors"] = dict(self.capture_errors)
         atomic(self.shared / "report.json", result)
         return result
 

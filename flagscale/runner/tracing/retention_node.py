@@ -20,7 +20,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .retention import NodeEvidence
+from .retention import NodeEvidence, incident_snapshot
 
 
 def socket_path(directory, run_id, node):
@@ -42,6 +42,66 @@ def atomic(path, value):
             os.replace(f.name, path)
         finally:
             Path(f.name).unlink(missing_ok=True)
+
+
+class IncidentFiles:
+    """Keep the first window and one later window per affected rank."""
+
+    def __init__(self, evidence, shared, node):
+        self.evidence, self.shared, self.node = evidence, shared, node
+        self.lock = threading.Lock()
+        self.generation = self.persisted = 0
+        self.queued = {}
+        self.triggers = {}
+        self.last_capture = {}
+        self.last_progress = {}
+
+    def request(self, rank, trigger):
+        if type(rank) is not int or rank < 0 or not isinstance(trigger, dict):
+            raise ValueError("invalid incident")
+        with self.lock:
+            first = (rank, "first")
+            slot = first if first not in self.triggers else (rank, "latest")
+            if any(self.triggers.get((rank, name)) == trigger for name in ("first", "latest")):
+                return
+            signature = (trigger.get("kind"), trigger.get("comm_uid_hash"))
+            previous = self.last_capture.get(rank)
+            if previous and signature == previous[0] and time.monotonic() - previous[1] < 60:
+                return
+            self.last_capture[rank] = (signature, time.monotonic())
+            self.generation += 1
+            self.triggers[slot] = trigger
+            self.queued[slot] = self.evidence.freeze_rank(rank, slot)
+
+    def publish(self):
+        with self.lock:
+            generation = self.generation
+            queued, self.queued = self.queued, {}
+            triggers = self.triggers.copy()
+            updates = {slot: self.evidence.followup(slot) for slot in triggers}
+        for (rank, name), frozen in queued.items():
+            snap = incident_snapshot(rank, frozen)
+            snap.update(run_id=self.evidence.run_id, rank=rank, trigger=triggers[rank, name])
+            atomic(self.shared / f"node-{self.node}.rank-{rank}.{name}-incident.json", snap)
+        for slot, trigger in triggers.items():
+            rank, name = slot
+            rows, omitted = updates[slot]
+            if (trigger, rows, omitted) == self.last_progress.get(slot):
+                continue
+            self.last_progress[slot] = (trigger, rows, omitted)
+            atomic(
+                self.shared / f"node-{self.node}.rank-{rank}.{name}-progress.json",
+                dict(
+                    run_id=self.evidence.run_id,
+                    rank=rank,
+                    trigger=trigger,
+                    observed_at_unix_ns=time.time_ns(),
+                    omitted_updates=omitted,
+                    observations=[json.loads(raw) for raw in rows],
+                ),
+            )
+
+        self.persisted = generation
 
 
 class Ingest(socketserver.StreamRequestHandler):
@@ -94,6 +154,12 @@ class Query(BaseHTTPRequestHandler):
             elif request["op"] == "consumed" and server.evidence.sealed:
                 server.acknowledged.set()
                 response = {"consumed": True}
+            elif request["op"] == "incident":
+                for rank in request["ranks"]:
+                    server.incidents.request(rank, request["trigger"])
+                response = {"generation": server.incidents.generation}
+            elif request["op"] == "incident_status":
+                response = {"persisted": server.incidents.persisted}
             elif request["op"] == "lookup":
                 response = server.evidence.lookup(request["event"])
             else:
@@ -176,6 +242,7 @@ def serve(args):
         api = ThreadingHTTPServer((args.bind, 0), Query)
         api.evidence, api.credential = evidence, secrets.token_urlsafe(32)
         api.acknowledged = threading.Event()
+        api.incidents = IncidentFiles(evidence, shared, args.node)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(cert, key)
         api.socket = ctx.wrap_socket(api.socket, server_side=True)
@@ -199,7 +266,6 @@ def serve(args):
         final = shared / f"node-{args.node}.final.json"
         sealed = False
         seal_time = None
-        frozen = None
         last_summary = 0
         previous_counts = {}
         minute_start = time.monotonic()
@@ -228,14 +294,8 @@ def serve(args):
                 last_summary = now
             if not sealed and now - minute_start >= 60:
                 interval()
-            incident = shared / "incident"
-            if incident.exists():
-                token = incident.read_text().strip()
-                if token and token != frozen:
-                    snap = evidence.snapshot(True)
-                    filename = "first-incident" if frozen is None else "latest-incident"
-                    atomic(shared / f"node-{args.node}.{filename}.json", snap)
-                    frozen = token
+            if api.incidents.triggers:
+                api.incidents.publish()
             if not sealed and (
                 path.with_suffix(".seal").exists() or (shared / f"seal-{args.node}").exists()
             ):
@@ -252,8 +312,16 @@ def serve(args):
                         with evidence.lock:
                             evidence.loss["unclosed_producer_stream"] += active
                     stopped = (Path(args.directory) / "stop.requested").exists()
-                    if stopped or evidence.loss:
+                    if path.with_suffix(".failed").exists() or (
+                        evidence.loss and not api.incidents.triggers
+                    ):
+                        # Failure with no online capture still needs the local recent window.
                         atomic(shared / f"node-{args.node}.stop.json", evidence.snapshot(True))
+                    if stopped and getattr(args, "heartbeat_dir", None):
+                        atomic(
+                            Path(args.heartbeat_dir) / f"node-{args.node}.heartbeat-exit.json",
+                            dict(run_id=args.run_id, sources=evidence.status()["sources"]),
+                        )
                     snap = evidence.snapshot(False)
                     snap.update(run_id=args.run_id, node=args.node)
                     atomic(final, snap)
@@ -269,6 +337,7 @@ def serve(args):
                 finished = True
                 break
             terminate.wait(0.2)
+        api.incidents.publish()
         if not finished and not sealed:
             with evidence.lock:
                 evidence.loss["collector_terminated_before_seal"] += 1
@@ -285,6 +354,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--directory", required=True)
     p.add_argument("--run-id", required=True)
+    p.add_argument("--heartbeat-dir")
     p.add_argument("--node", type=int, required=True)
     p.add_argument("--bind", required=True)
     p.add_argument("--window-bytes", type=int, default=32 * 1024 * 1024)

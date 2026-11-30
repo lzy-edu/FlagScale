@@ -137,6 +137,37 @@ class TraceAnalyzer:
         self._h2_suppressed_calls: set[tuple[int, int, int]] = set()
         self._reported: set[tuple[Any, ...]] = set()
 
+    def incident_ranks(self, finding):
+        """Translate communicator-local ranks to the global ranks used by recorders."""
+        members = self._comm_members.get((self.run_id, finding.comm_uid_hash), {})
+        detail = finding.details
+        ends = [detail.get(k) for k in ("src_comm_rank", "dst_comm_rank")]
+        if all(i in members for i in ends):
+            return {members[i] for i in ends}
+        ranks = set(members.values())
+        ranks.update(
+            r for r in (detail.get("rank"), detail.get("root_rank")) if type(r) is int and r >= 0
+        )
+        return ranks
+
+    def related_ranks(self, rank):
+        """Peers in outstanding communication when a heartbeat or stream goes missing."""
+        ranks = {rank}
+        for run, comm in {(r, c) for r, c, _ in self._rounds}:
+            group = self._comm_members.get((run, comm), {}).values()
+            if rank in group:
+                ranks.update(group)
+        for run, comm, src, dst in self._p2p_calls:
+            members = self._comm_members.get((run, comm), {})
+            peers = {members[key] for key in (src, dst) if key in members}
+            if rank in peers:
+                ranks.update(peers if len(peers) == 2 else members.values())
+        return ranks
+
+    def last_heartbeat_ns(self, rank):
+        sample = self._heartbeats.get(rank)
+        return sample.event.get("timestamp_unix_ns") if sample else None
+
     def ingest(
         self,
         event: dict[str, Any],

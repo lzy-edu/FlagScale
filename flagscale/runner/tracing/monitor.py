@@ -256,7 +256,10 @@ def run_monitor(args: argparse.Namespace) -> int:
     trace_tailer = live or JsonlTailer(trace_dir)
     tailers = [trace_tailer]
     if args.heartbeat_dir:
-        tailers.append(JsonlTailer(Path(args.heartbeat_dir)))
+        from flagscale.runner.heartbeat.monitor import JsonlTailer as HeartbeatTailer
+
+        heartbeat_tailer = HeartbeatTailer if live else JsonlTailer
+        tailers.append(heartbeat_tailer(Path(args.heartbeat_dir)))
     hardware_reader = HardwareHealthReader(
         Path(args.heartbeat_dir) if args.heartbeat_dir else trace_dir,
         args.run_id,
@@ -291,6 +294,8 @@ def run_monitor(args: argparse.Namespace) -> int:
                         observed_unix_ns=observed_unix_ns,
                     )
 
+            if live:
+                live.capture_gaps(analyzer)
             scan_unix_ns = time.time_ns()
             hardware_health, _hardware_findings = hardware_reader.poll(scan_unix_ns)
             inspector = live or inspector_reader.poll()
@@ -302,8 +307,10 @@ def run_monitor(args: argparse.Namespace) -> int:
                 trace_source_issues=trace_tailer.source_issues(),
             )
             if not stopping and not (trace_dir / "stop.requested").exists():
-                if live and findings:
-                    live.freeze()
+                if live:
+                    if args.heartbeat_dir:
+                        live.heartbeat_incidents(args.heartbeat_dir, analyzer)
+                    live.freeze_findings(findings, analyzer)
                 _append_findings(output, findings)
 
             exit_code = _completion_exit_code(completion_file)
@@ -357,6 +364,8 @@ def run_monitor(args: argparse.Namespace) -> int:
                     trace_source_issues=trace_tailer.source_issues(),
                 )
                 if not stopping and not (trace_dir / "stop.requested").exists():
+                    if live:
+                        live.freeze_findings(final_findings, analyzer)
                     _append_findings(output, final_findings)
                 stop_reason = "training_complete" if exit_code == 0 else "failure_grace_elapsed"
                 break

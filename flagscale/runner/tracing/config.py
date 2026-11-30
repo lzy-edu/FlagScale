@@ -206,6 +206,8 @@ class TraceLaunchConfig:
                 "--window-bytes",
                 str(self.retention_window_bytes),
             ]
+            if self.heartbeat_dir:
+                command.extend(["--heartbeat-dir", self.heartbeat_dir])
             shared = os.path.join(self.trace_dir, "retention")
             ready = shlex.quote(os.path.join(shared, f"node-{node_rank}.endpoint"))
             lines += [
@@ -343,7 +345,12 @@ class TraceLaunchConfig:
             from .retention_node import socket_path
 
             local = socket_path(self.trace_dir, self.run_id, node_rank).with_suffix(".seal")
-            return [f"touch {shlex.quote(str(local))} {shlex.quote(marker)}"]
+            requested = shlex.quote(os.path.join(self.trace_dir, "stop.requested"))
+            failed = shlex.quote(str(local.with_suffix(".failed")))
+            return [
+                f"if [ \\$rc -ne 0 ] && [ ! -e {requested} ]; then touch {failed}; fi",
+                f"touch {shlex.quote(str(local))} {shlex.quote(marker)}",
+            ]
         if not self.enabled or not self.training_state_file:
             return []
         command = [

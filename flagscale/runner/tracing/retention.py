@@ -65,6 +65,27 @@ def valid_channels(row):
     return len(seen) == expected and row.get("invalid") is False
 
 
+class IncidentWatch:
+    """Bound updates for the specific calls that were pending at first observation."""
+
+    def __init__(self, keys, budget):
+        self.calls = {key[1:5] for key in keys}
+        self.budget = budget
+        self.rows = {}
+        self.size = 0
+        self.omitted = 0
+
+    def observe(self, key, raw):
+        if key[1:5] not in self.calls:
+            return
+        size = self.size + len(raw) - len(self.rows.get(key, b""))
+        if size > self.budget:
+            self.omitted += 1
+            return
+        self.rows[key] = raw
+        self.size = size
+
+
 class NodeEvidence:
     def __init__(self, run_id, budget):
         self.run_id = run_id
@@ -84,10 +105,16 @@ class NodeEvidence:
         self.forgotten = {}
         self.counts = Counter()
         self.loss = Counter()
+        self.loss_sources = set()
+        # Only calls present in a frozen incident are watched after it. Each
+        # slot keeps at most the keys already present in the bounded pin set.
+        self.watches = {}
+        self.device_seen_while_open = set()
 
     def _pin(self, key, raw):
         old = self.pins.get(key, b"")
         if self.pin_bytes + len(raw) - len(old) > self.pin_budget:
+            self.loss_sources.add(key[1:3])
             self.loss["pending_capacity_exceeded"] += 1
             return
         self.pin_bytes += len(raw) - len(old)
@@ -128,6 +155,12 @@ class NodeEvidence:
                 self.bridge.append(raw, self._evicted_bridge)
                 self.counts["device_records"] += 1
                 call = call_key(row)
+                waiting = self.pins.get(("await_device", *call))
+                self._release(("await_device", *call))
+                if ("cpu", *call) in self.pins:
+                    self.device_seen_while_open.add(call)
+                for watch in self.watches.values():
+                    watch.observe(key, raw)
                 previous = self.pins.get(key)
                 if previous is not None:
                     earlier = json.loads(previous)
@@ -155,6 +188,7 @@ class NodeEvidence:
                         )
                     )
                     if conflict:
+                        self.loss_sources.add(key[1:3])
                         self.loss["device_revision_conflict"] += 1
                         self._pin(("conflict", *key[1:]), raw)
                         return
@@ -170,10 +204,14 @@ class NodeEvidence:
                     self._pin(key, raw)
                     if previous is None and key in self.pins:
                         self.device_calls[call] += 1
-                        if call in self.enter_rows:
-                            self._pin(("api_for_device", *call), self.enter_rows[call])
+                        enter = (
+                            waiting or self.enter_rows.get(call) or self.pins.get(("cpu", *call))
+                        )
+                        if enter:
+                            self._pin(("api_for_device", *call), enter)
             elif kind == "flagscale_bridge_error_v1":
                 self.bridge_errors.add((row.get("hostname"), row.get("pid")))
+                self.loss_sources.add((row.get("hostname"), row.get("pid")))
                 self.loss["bridge_error"] += 1
             elif kind == "flagscale_bridge_lifecycle_v1":
                 self.counts["contexts_finalized"] += 1
@@ -202,19 +240,63 @@ class NodeEvidence:
                                 self.counts["cpu_api_elapsed_ns"] += end - begin
                                 self.counts["timed_api_exits"] += 1
                         self._release(key)
+                        call = call_key(row)
+                        # An asynchronous API return can precede the first profiler callback.
+                        if (
+                            previous
+                            and row.get("profiler_bridge")
+                            and row.get("result", 0) == 0
+                            and row.get("comm_nranks", 0) > 1
+                            and row.get("count", 0) > 0
+                            and row.get("api")
+                            in {
+                                "ncclAllReduce",
+                                "ncclAllGather",
+                                "ncclReduceScatter",
+                                "ncclReduce",
+                                "ncclBroadcast",
+                                "ncclSend",
+                                "ncclRecv",
+                            }
+                            and call not in self.device_seen_while_open
+                            and call not in self.bridge_index
+                        ):
+                            self._pin(("await_device", *call), previous)
+                        self.device_seen_while_open.discard(call)
+                        for watch in self.watches.values():
+                            watch.observe(key, raw)
                         self.counts["api_exit"] += 1
                 elif event == "probe_status":
                     for name in ("dropped_events", "write_errors", "sync_errors"):
                         if row.get(name, 0):
+                            self.loss_sources.add((row.get("hostname"), row.get("pid")))
                             self.loss[name] = max(self.loss[name], row[name])
             else:
                 raise ValueError("Unexpected run or record type")
+
+    def _loss_ranks(self):
+        if not self.loss:
+            return []
+        if any(
+            k in self.loss
+            for k in (
+                "invalid_input_stream",
+                "unclosed_producer_stream",
+                "collector_terminated_before_seal",
+            )
+        ):
+            return None
+        owners = {(host, pid): rank for rank, pid, host in self.known}
+        if not self.loss_sources or not self.loss_sources.issubset(owners):
+            return None
+        return sorted({owners[source] for source in self.loss_sources})
 
     def status(self):
         with self.lock:
             return dict(
                 counts=dict(self.counts),
                 loss=dict(self.loss),
+                loss_ranks=self._loss_ranks(),
                 sealed=self.sealed,
                 probe_bytes=self.probe.size,
                 bridge_bytes=self.bridge.size,
@@ -273,3 +355,34 @@ class NodeEvidence:
                 if include_recent
                 else [],
             )
+
+    def freeze_rank(self, rank, slot):
+        """Capture references at detection time. Decode and persist off the ingest lock."""
+        with self.lock:
+            identities = {(h, p) for r, p, h in self.known if r == rank}
+            pending = {k: raw for k, raw in self.pins.items() if k[1:3] in identities}
+            self.watches[slot] = IncidentWatch(pending, self.pin_budget)
+            return (
+                identities,
+                tuple(pending.values()),
+                tuple(self.probe.rows.values()),
+                tuple(self.bridge.rows.values()),
+                self.status(),
+            )
+
+    def followup(self, slot):
+        with self.lock:
+            watch = self.watches[slot]
+            return tuple(watch.rows.values()), watch.omitted
+
+
+def incident_snapshot(rank, frozen):
+    identities, pending, probe, bridge, status = frozen
+    return dict(
+        status=status,
+        pending=[json.loads(raw) for raw in pending],
+        recent_probe=[r for r in map(json.loads, probe) if r.get("rank") == rank],
+        recent_bridge=[
+            r for r in map(json.loads, bridge) if (r.get("hostname"), r.get("pid")) in identities
+        ],
+    )

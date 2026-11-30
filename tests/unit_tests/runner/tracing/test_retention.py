@@ -100,3 +100,78 @@ def test_conflicting_revision_and_capacity_are_reported():
     assert status["loss"]["pending_capacity_exceeded"] > 0
     assert status["pin_bytes"] <= status["byte_budget"]
     assert state.lookup(cpu(1, "enter"))["kernel_execution_status"] == "unknown"
+
+
+def test_api_exit_and_two_window_wraps_before_first_device_callback(tmp_path):
+    from flagscale.runner.tracing.retention_node import IncidentFiles
+
+    state = NodeEvidence("test", 2048)
+    for rank in (0, 1):
+        append(
+            state, dict(run_id="test", event="process_start", hostname="n", rank=rank, pid=2 + rank)
+        )
+    append(state, cpu(1, "enter"))
+    append(state, cpu(1, "exit"))
+    for i in range(2, 55):
+        for row in (cpu(i, "enter"), device(i, 1, 9), cpu(i, "exit")):
+            append(state, row)
+    assert [r["call_seq"] for r in state.snapshot(False)["pending"]] == [1]
+    append(state, dict(cpu(120, "enter"), rank=1, pid=3))
+    history = IncidentFiles(state, tmp_path, 0)
+    trigger = dict(kind="collective_missing_enter", detected_at_unix_ns=101)
+    history.request(0, trigger)
+    append(state, device(1, 1, 0))
+    append(state, device(1, 2, 12))
+    history.publish()
+    first_path = tmp_path / "node-0.rank-0.first-incident.json"
+    first = first_path.read_bytes()
+    snap = json.loads(first)
+    assert [r["call_seq"] for r in snap["pending"]] == [1]
+    assert {r["pid"] for r in snap["recent_probe"]} == {2}
+    assert snap["trigger"] == trigger
+    report = json.loads((tmp_path / "node-0.rank-0.first-progress.json").read_text())
+    assert report["observations"][0]["channels"][0]["end"] == 12
+    history.request(0, trigger)
+    history.publish()
+    assert first_path.read_bytes() == first
+    assert not list(tmp_path.glob("*latest-incident*"))
+    assert [r["pid"] for r in state.snapshot(False)["pending"]] == [3]
+
+
+def test_p2p_uses_communicator_rank_mapping():
+    from flagscale.runner.tracing.analyzer import Finding, TraceAnalyzer
+
+    analyzer = TraceAnalyzer(run_id="test")
+    for global_rank, local in [(4, 0), (6, 1), (7, 2)]:
+        analyzer.ingest(
+            dict(
+                run_id="test",
+                event="comm_init",
+                result=0,
+                rank=global_rank,
+                comm_rank=local,
+                comm_uid_hash="c",
+            ),
+            observed_monotonic_s=0,
+            observed_unix_ns=0,
+        )
+    finding = Finding(
+        "p2p_missing_counterpart", "test", "c", 1, 123, dict(src_comm_rank=1, dst_comm_rank=0)
+    )
+    assert analyzer.incident_ranks(finding) == {4, 6}
+    finding.details["dst_comm_rank"] = 9
+    assert analyzer.incident_ranks(finding) == {4, 6, 7}
+
+
+def test_probe_loss_identifies_only_the_reporting_rank():
+    state = NodeEvidence("test", 4096)
+    for rank in (0, 1, 2):
+        append(
+            state, dict(run_id="test", event="process_start", hostname="h", rank=rank, pid=rank + 5)
+        )
+    append(
+        state,
+        dict(run_id="test", event="probe_status", hostname="h", rank=1, pid=6, dropped_events=3),
+    )
+    assert state.status()["loss"] == {"dropped_events": 3}
+    assert state.status()["loss_ranks"] == [1]
