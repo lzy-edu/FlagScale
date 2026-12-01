@@ -13,7 +13,7 @@ from .retention_node import NodeClient, atomic
 class LiveNodes:
     enabled = True
 
-    def __init__(self, directory, run_id, count, local_processes=0):
+    def __init__(self, directory, run_id, count, local_processes=0, *, worker_collectors=False):
         self.shared = Path(directory) / "retention"
         self.run_id, self.count, self.local_processes = run_id, count, local_processes
         self.clients = {}
@@ -22,6 +22,8 @@ class LiveNodes:
         self.statuses = {}
         self.read_errors = {}
         self.owners = {}
+        self.worker_collectors = worker_collectors
+        self.rank_owners = {}
         self.pool = ThreadPoolExecutor(max_workers=max(1, min(count, 32)))
         self.max_read_rounds = 4
         self.pending_incidents = {}
@@ -58,6 +60,8 @@ class LiveNodes:
                     self.read_errors.pop(node, None)
                     for rank, pid, host in status["sources"]:
                         self.owners[(host, pid)] = node
+                        if self.worker_collectors:
+                            self.rank_owners[rank] = node
                     events.extend(data["events"])
                     if self.cursor[node] < status["last_sequence"]:
                         active.append(node)
@@ -123,14 +127,23 @@ class LiveNodes:
 
     def incident(self, ranks, kind, stamp, **details):
         trigger = dict(kind=kind, detected_at_unix_ns=stamp, **details)
+        if self.worker_collectors:
+            for rank in ranks:
+                self.pending_incidents.setdefault((self.rank_owners.get(rank), rank), trigger)
+            return
         for node in range(self.count):
             for rank in self._ranks(node) & ranks:
                 self.pending_incidents.setdefault((node, rank), trigger)
 
     def flush_incidents(self):
+        for node, rank in list(self.pending_incidents):
+            if node is None and rank in self.rank_owners:
+                trigger = self.pending_incidents.pop((None, rank))
+                self.pending_incidents.setdefault((self.rank_owners[rank], rank), trigger)
         jobs = [
             (key, self.pool.submit(self._send_incident, *key, trigger))
             for key, trigger in self.pending_incidents.items()
+            if key[0] is not None
         ]
         for key, job in jobs:
             try:
@@ -204,12 +217,15 @@ class LiveNodes:
             except (OSError, KeyError, ValueError) as exc:
                 errors[n] = str(exc)
         complete = len(finals) == self.count and not self.pending_incidents
+        ranks_seen = set()
         for n, status in finals.items():
             ranks = {r for r, _, _ in status["sources"]}
+            ranks_seen.update(ranks)
             expected = set(range(n * self.local_processes, (n + 1) * self.local_processes))
             sources = {(h, p) for _, p, h in status["sources"]}
             if (
-                (self.local_processes and ranks != expected)
+                (self.worker_collectors and len(ranks) != 1)
+                or (self.local_processes and ranks != expected)
                 or not ranks
                 or sources - {tuple(x) for x in status["bridge_sources"]}
                 or self.cursor[n] != status["last_sequence"]
@@ -217,6 +233,8 @@ class LiveNodes:
                 or self.gaps[n]
             ):
                 complete = False
+        if self.worker_collectors and ranks_seen != set(range(self.count)):
+            complete = False
         return dict(
             run_id=self.run_id,
             status="complete" if complete else "incomplete",
@@ -252,6 +270,7 @@ class LiveNodes:
                         self.capture_errors.pop(str(node), None)
             if (
                 not result["missing_seals"]
+                and not self.pending_incidents
                 and not self.capture_errors
                 and all(
                     self.cursor[n] >= s["last_sequence"] for n, s in result["node_status"].items()

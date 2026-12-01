@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -11,6 +12,8 @@
 
 namespace flagscale_trace {
 inline const char* collector_path() {
+  const char* directory = std::getenv("FLAGSCALE_TRACE_WORKER_SOCKET_DIR");
+  if (directory && *directory) return directory;
   const char* path = std::getenv("FLAGSCALE_TRACE_COLLECTOR_SOCKET");
   return path && *path ? path : nullptr;
 }
@@ -18,8 +21,23 @@ inline const char* collector_path() {
 inline int connect_collector(const char* path) {
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
-  if (std::strlen(path) >= sizeof(address.sun_path)) { errno = ENAMETOOLONG; return -1; }
-  std::memcpy(address.sun_path, path, std::strlen(path) + 1);
+  const char* directory = std::getenv("FLAGSCALE_TRACE_WORKER_SOCKET_DIR");
+  if (directory && *directory) {
+    const char* rank = std::getenv("LOCAL_RANK");
+    if (!rank || !*rank || rank[std::strspn(rank, "0123456789")] != '\0') {
+      errno = EINVAL;
+      return -1;
+    }
+    const int length = std::snprintf(address.sun_path, sizeof(address.sun_path),
+                                     "%s/worker-%s/events", directory, rank);
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(address.sun_path)) {
+      errno = ENAMETOOLONG;
+      return -1;
+    }
+  } else {
+    if (std::strlen(path) >= sizeof(address.sun_path)) { errno = ENAMETOOLONG; return -1; }
+    std::memcpy(address.sun_path, path, std::strlen(path) + 1);
+  }
   const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (fd < 0) return -1;
   // A saturated local collector must not stall NCCL initialization. After

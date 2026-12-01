@@ -91,6 +91,7 @@ class TraceLaunchConfig:
     training_state_file: str = ""
     shutdown_timeout_s: float = 30.0
     retention_window_bytes: int = 0
+    processes_per_node: tuple[int, ...] = ()
     inspector_enabled: bool = False
     inspector_plugin_library: str = ""
     inspector_bridge_library: str = ""
@@ -187,9 +188,9 @@ class TraceLaunchConfig:
             lines.append("unset FLAGSCALE_TRACE_PROFILER_BRIDGE")
 
         if self.retention_window_bytes:
-            from .retention_node import socket_path
-
-            node_socket = socket_path(self.trace_dir, self.run_id, node_rank)
+            counts = self.processes_per_node or (self.local_processes or 1,) * (
+                self.expected_nodes or 1
+            )
             local_host = self.peer_hosts[node_rank] if self.peer_hosts else "127.0.0.1"
             command = [
                 "python",
@@ -205,21 +206,24 @@ class TraceLaunchConfig:
                 local_host,
                 "--window-bytes",
                 str(self.retention_window_bytes),
+                "--workers",
+                str(counts[node_rank]),
+                "--first-collector",
+                str(sum(counts[:node_rank])),
             ]
             if self.heartbeat_dir:
                 command.extend(["--heartbeat-dir", self.heartbeat_dir])
-            shared = os.path.join(self.trace_dir, "retention")
-            ready = shlex.quote(os.path.join(shared, f"node-{node_rank}.endpoint"))
-            lines += [
-                f"LC_ALL=C grep -aqF FLAGSCALE_TRACE_COLLECTOR_SOCKET {qlib} || {{ echo 'Probe lacks bounded recorder support' >&2; exit 1; }}",
-                f"LC_ALL=C grep -aqF FLAGSCALE_TRACE_COLLECTOR_SOCKET {bridge_library} || {{ echo 'Profiler bridge lacks bounded recorder support' >&2; exit 1; }}",
-                f"mkdir -p -m 700 {shlex.quote(shared)}",
-                f"nohup {shlex.join(command)} > {shlex.quote(os.path.join(shared, f'node-{node_rank}.log'))} 2>&1 &",
-                f"for i in {{1..100}}; do test -S {shlex.quote(str(node_socket))} && test -s {ready} && break; sleep 0.1; done",
-                f"test -S {shlex.quote(str(node_socket))} || exit 1",
-                f"test -s {ready} || exit 1",
-                f"export FLAGSCALE_TRACE_COLLECTOR_SOCKET={shlex.quote(str(node_socket))}",
-            ]
+            for library in (qlib, bridge_library):
+                lines.append(
+                    f"LC_ALL=C grep -aqF FLAGSCALE_TRACE_WORKER_SOCKET_DIR {library} || "
+                    "{ echo 'Rebuild the FlagScale Probe and Profiler bridge for per-worker recording' >&2; exit 1; }"
+                )
+            lines.extend(
+                [
+                    f"FLAGSCALE_TRACE_WORKER_SOCKET_DIR=$({shlex.join(command)}) || exit 1",
+                    "export FLAGSCALE_TRACE_WORKER_SOCKET_DIR",
+                ]
+            )
         # With a shared trace directory, a single analyzer on node zero sees all ranks.
         if node_rank == 0:
             monitor_cmd = [
@@ -257,9 +261,8 @@ class TraceLaunchConfig:
                 monitor_cmd.extend(
                     [
                         "--retention-nodes",
-                        str(self.expected_nodes or 1),
-                        "--local-processes",
-                        str(self.local_processes),
+                        str(sum(counts)),
+                        "--worker-collectors",
                         "--shutdown-timeout",
                         str(self.shutdown_timeout_s),
                     ]
@@ -341,15 +344,10 @@ class TraceLaunchConfig:
 
     def publication_lines(self, node_rank: int) -> list[str]:
         if self.enabled and self.retention_window_bytes:
-            marker = os.path.join(self.trace_dir, "retention", f"seal-{node_rank}")
-            from .retention_node import socket_path
-
-            local = socket_path(self.trace_dir, self.run_id, node_rank).with_suffix(".seal")
             requested = shlex.quote(os.path.join(self.trace_dir, "stop.requested"))
-            failed = shlex.quote(str(local.with_suffix(".failed")))
             return [
-                f"if [ \\$rc -ne 0 ] && [ ! -e {requested} ]; then touch {failed}; fi",
-                f"touch {shlex.quote(str(local))} {shlex.quote(marker)}",
+                f"if [ \\$rc -ne 0 ] && [ ! -e {requested} ]; then {self._mark_workers(node_rank, 'failed')}; fi",
+                self._mark_workers(node_rank, "seal"),
             ]
         if not self.enabled or not self.training_state_file:
             return []
@@ -398,14 +396,17 @@ class TraceLaunchConfig:
             line += ' --result "$training_stop_rc"'
         lines = [line + " || true"]
         if self.retention_window_bytes and event == "worker_stop_finished":
-            marker = shlex.quote(os.path.join(self.trace_dir, "retention", f"seal-{node_rank}"))
-            from .retention_node import socket_path
-
-            local = socket_path(self.trace_dir, self.run_id, node_rank).with_suffix(".seal")
             lines.append(
-                f'if [ "$training_stop_rc" -eq 0 ]; then touch {shlex.quote(str(local))} {marker}; fi'
+                f'if [ "$training_stop_rc" -eq 0 ]; then {self._mark_workers(node_rank, "seal")}; fi'
             )
         return lines
+
+    def _mark_workers(self, node_rank, kind):
+        from .retention_node import socket_path
+
+        local = socket_path(self.trace_dir, self.run_id, node_rank).with_suffix(f".{kind}")
+        shared = Path(self.trace_dir) / "retention" / f"{kind}-{node_rank}"
+        return f"if [ -d {shlex.quote(str(local.parent))} ]; then touch {shlex.quote(str(local))}; fi; touch {shlex.quote(str(shared))}"
 
 
 def _default_probe_path() -> str:

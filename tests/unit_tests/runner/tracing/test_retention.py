@@ -175,3 +175,50 @@ def test_probe_loss_identifies_only_the_reporting_rank():
     )
     assert state.status()["loss"] == {"dropped_events": 3}
     assert state.status()["loss_ranks"] == [1]
+
+
+def test_standard_launch_allocates_one_collector_per_worker(tmp_path):
+    from flagscale.runner.tracing.config import TraceLaunchConfig
+
+    config = TraceLaunchConfig(
+        enabled=True,
+        run_id="test",
+        trace_dir=str(tmp_path),
+        probe_library="probe.so",
+        inspector_enabled=True,
+        inspector_plugin_library="plugin.so",
+        inspector_bridge_library="bridge.so",
+        processes_per_node=(2, 3),
+        retention_window_bytes=1001,
+    )
+    primary = "\n".join(config.shell_setup_lines(0))
+    secondary = "\n".join(config.shell_setup_lines(1))
+    assert "--workers 2 --first-collector 0" in primary
+    assert "--workers 3 --first-collector 2" in secondary
+    assert "--retention-nodes 5 --worker-collectors" in primary
+    # A separately constructed stop launcher has no cached worker counts.
+    fresh = TraceLaunchConfig(
+        enabled=True, trace_dir=str(tmp_path), run_id="test", retention_window_bytes=1001
+    )
+    assert (
+        str(tmp_path / "retention" / "seal-1")
+        in fresh.stop_evidence_lines(1, "worker_stop_finished")[-1]
+    )
+
+
+def test_worker_collectors_validate_actual_global_ranks(tmp_path):
+    from flagscale.runner.tracing.retention_monitor import LiveNodes
+
+    live = LiveNodes(tmp_path, "test", 2, worker_collectors=True)
+    for collector, rank in enumerate([1, 0]):
+        live.statuses[collector] = dict(
+            sealed=True,
+            sources=[(rank, 10 + rank, "host")],
+            bridge_sources=[("host", 10 + rank)],
+            last_sequence=0,
+            loss={},
+        )
+    assert live.final_status()["status"] == "complete"
+    live.statuses[1] = live.statuses[0]
+    assert live.final_status()["status"] == "incomplete"
+    live.pool.shutdown()

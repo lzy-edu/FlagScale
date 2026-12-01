@@ -3,6 +3,7 @@
 """Job-scoped recorder for one node. Only the control manifest and reports are shared."""
 
 import argparse
+import errno
 import hashlib
 import hmac
 import http.client
@@ -14,6 +15,7 @@ import signal
 import socketserver
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -205,10 +207,89 @@ class NodeClient:
             conn.close()
 
 
+def start_workers(args):
+    """Start local collectors together and return the worker socket directory once all are ready."""
+    root = socket_path(args.directory, args.run_id, args.node).parent
+    shared = Path(args.directory) / "retention"
+    shared.mkdir(mode=0o700, parents=True, exist_ok=True)
+    budget, remainder = divmod(args.window_bytes, args.workers)
+    if budget < 1:
+        raise ValueError("retention_window_bytes must provide at least one byte per local worker")
+    root.mkdir(mode=0o700)
+    workers = []
+    try:
+        for local_rank in range(args.workers):
+            collector = args.first_collector + local_rank
+            command = [
+                sys.executable,
+                "-m",
+                "flagscale.runner.tracing.retention_node",
+                "--directory",
+                args.directory,
+                "--run-id",
+                args.run_id,
+                "--bind",
+                args.bind,
+                "--node",
+                str(collector),
+                "--host-node",
+                str(args.node),
+                "--local-rank",
+                str(local_rank),
+                "--window-bytes",
+                str(budget + (local_rank < remainder)),
+            ]
+            if args.heartbeat_dir:
+                command.extend(["--heartbeat-dir", args.heartbeat_dir])
+            log = shared / f"node-{collector}.log"
+            with log.open("a") as output:
+                child = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            workers.append(
+                (
+                    child,
+                    root / f"worker-{local_rank}" / "events",
+                    shared / f"node-{collector}.endpoint",
+                    log,
+                )
+            )
+        deadline = time.monotonic() + 30
+        while True:
+            for child, _, _, log in workers:
+                if child.poll() is not None:
+                    raise RuntimeError(f"Trace collector exited during startup; see {log}")
+            if all(path.is_socket() and manifest.is_file() for _, path, manifest, _ in workers):
+                return root
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Trace collectors did not become ready; see {shared}")
+            time.sleep(0.1)
+    except BaseException:
+        for child, *_ in workers:
+            child.terminate()
+        for child, _, manifest, _ in workers:
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+            manifest.unlink(missing_ok=True)
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+
+
 def serve(args):
     shared = Path(args.directory) / "retention"
     shared.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = socket_path(args.directory, args.run_id, args.node)
+    host_node = args.node if getattr(args, "host_node", None) is None else args.host_node
+    host_path = socket_path(args.directory, args.run_id, host_node)
+    path = host_path
+    if getattr(args, "local_rank", None) is not None:
+        path = host_path.parent / f"worker-{args.local_rank}" / "events"
     path.parent.mkdir(mode=0o700)  # Exclusive ownership of this run/node endpoint.
     endpoint = shared / f"node-{args.node}.endpoint"
     ing = api = None
@@ -297,7 +378,7 @@ def serve(args):
             if api.incidents.triggers:
                 api.incidents.publish()
             if not sealed and (
-                path.with_suffix(".seal").exists() or (shared / f"seal-{args.node}").exists()
+                host_path.with_suffix(".seal").exists() or (shared / f"seal-{host_node}").exists()
             ):
                 if seal_time is None:
                     # Producers have been confirmed exited by their local supervisor.
@@ -312,8 +393,10 @@ def serve(args):
                         with evidence.lock:
                             evidence.loss["unclosed_producer_stream"] += active
                     stopped = (Path(args.directory) / "stop.requested").exists()
-                    if path.with_suffix(".failed").exists() or (
-                        evidence.loss and not api.incidents.triggers
+                    if (
+                        host_path.with_suffix(".failed").exists()
+                        or (shared / f"failed-{host_node}").exists()
+                        or (evidence.loss and not api.incidents.triggers)
                     ):
                         # Failure with no online capture still needs the local recent window.
                         atomic(shared / f"node-{args.node}.stop.json", evidence.snapshot(True))
@@ -348,6 +431,14 @@ def serve(args):
             if server:
                 server.server_close()
         shutil.rmtree(path.parent)
+        if path != host_path and not any(host_path.parent.glob("worker-*")):
+            host_path.with_suffix(".seal").unlink(missing_ok=True)
+            host_path.with_suffix(".failed").unlink(missing_ok=True)
+            try:
+                host_path.parent.rmdir()
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.ENOENT):
+                    raise
 
 
 def main():
@@ -358,7 +449,17 @@ def main():
     p.add_argument("--node", type=int, required=True)
     p.add_argument("--bind", required=True)
     p.add_argument("--window-bytes", type=int, default=32 * 1024 * 1024)
-    serve(p.parse_args())
+    p.add_argument("--workers", type=int)
+    p.add_argument("--first-collector", type=int, default=0)
+    p.add_argument("--host-node", type=int)
+    p.add_argument("--local-rank", type=int)
+    args = p.parse_args()
+    if args.workers is None:
+        serve(args)
+    else:
+        if args.workers < 1:
+            p.error("--workers must be positive")
+        print(start_workers(args))
 
 
 if __name__ == "__main__":

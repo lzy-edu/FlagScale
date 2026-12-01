@@ -252,7 +252,13 @@ def run_monitor(args: argparse.Namespace) -> int:
     if getattr(args, "retention_nodes", 0):
         from .retention_monitor import LiveNodes
 
-        live = LiveNodes(trace_dir, args.run_id, args.retention_nodes, args.local_processes)
+        live = LiveNodes(
+            trace_dir,
+            args.run_id,
+            args.retention_nodes,
+            args.local_processes,
+            worker_collectors=getattr(args, "worker_collectors", False),
+        )
     trace_tailer = live or JsonlTailer(trace_dir)
     tailers = [trace_tailer]
     if args.heartbeat_dir:
@@ -435,6 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--inspector-dir")
     parser.add_argument("--inspector-correlation-window", type=float, default=5.0)
     parser.add_argument("--drain-timeout", type=float, default=2.0)
+    parser.add_argument("--worker-collectors", action="store_true")
     parser.add_argument("--retention-nodes", type=int, default=0)
     parser.add_argument("--local-processes", type=int, default=0)
     parser.add_argument("--expected-nodes", type=int, default=0)
