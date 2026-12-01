@@ -510,8 +510,13 @@ def prepare_trace_launch_config(
     if not isinstance(inspector, dict):
         raise ValueError("tracing.inspector must be a mapping")
     inspector_enabled = _bool(inspector.get("enabled", False), "inspector.enabled")
+    # A bridged NVIDIA H3 run collects bounded evidence by default. The budget
+    # is per host and is shared by its workers.
+    default_window = (
+        32 * 1024 * 1024 if inspector_enabled and inspector.get("bridge_library") else 0
+    )
     retention_window_bytes = _non_negative_int(
-        raw_dict.get("retention_window_bytes", 0), "retention_window_bytes"
+        raw_dict.get("retention_window_bytes", default_window), "retention_window_bytes"
     )
     if retention_window_bytes and not (inspector_enabled and inspector.get("bridge_library")):
         raise ValueError("Bounded trace retention requires the NVIDIA Profiler bridge")
